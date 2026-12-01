@@ -1,0 +1,134 @@
+name: Public weather archive OEAH
+on:
+  push:
+    branches: [weather-archive-oeah-2024-2025]
+    paths: ['.github/workflows/public-weather-oeah.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  acquire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install acquisition dependencies
+        run: python -m pip install requests pandas xlsxwriter
+      - name: Retrieve and validate public data
+        shell: bash
+        run: |
+          python - <<'PY'
+          import io, json, pathlib, re, traceback
+          import pandas as pd
+          import requests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          out=pathlib.Path("weather_output"); out.mkdir(exist_ok=True)
+          session=requests.Session()
+          session.mount("https://",HTTPAdapter(max_retries=Retry(total=2,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+          start="2024-09-01"; end="2025-12-31"
+          local_index=pd.date_range(start, "2026-01-01", freq="h", inclusive="left",tz="Asia/Riyadh")
+          assert len(local_index)==11688
+          sources=[]; tables={}; errors=[]
+          def get(url,params=None):
+              r=session.get(url,params=params,timeout=90); r.raise_for_status(); return r
+          def record(label,url,n,notes):
+              sources.append(dict(source=label,url=url,records=n,notes=notes))
+          def fail(label,exc):
+              errors.append(dict(source=label,error=str(exc))); print(label,exc,flush=True)
+          def stamp(df,col):
+              df=df.copy(); t=pd.to_datetime(df[col],utc=True,errors="coerce")
+              df.insert(0,"timestamp_UTC",t.dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+              df.insert(1,"timestamp_Asia_Riyadh",t.dt.tz_convert("Asia/Riyadh").dt.strftime("%Y-%m-%dT%H:%M:%S+03:00"))
+              return df
+          # ERA5: hourly gridded reanalysis, NOT station observations.
+          api="https://archive-api.open-meteo.com/v1/archive"
+          variables="temperature_2m,relative_humidity_2m,dew_point_2m,surface_pressure,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,rain,shortwave_radiation,direct_radiation,diffuse_radiation,cloud_cover,vapour_pressure_deficit".split(",")
+          parts=[]
+          for a,b in [("2024-09-01","2024-12-31"),("2025-01-01","2025-06-30"),("2025-07-01","2025-12-31")]:
+              try:
+                  r=get(api,dict(latitude=25.2683,longitude=49.7086,start_date=a,end_date=b,timezone="Asia/Riyadh",models="era5",wind_speed_unit="ms",hourly=",".join(variables)))
+                  j=r.json(); d=pd.DataFrame(j["hourly"]); d["time"]=pd.to_datetime(d["time"]).dt.tz_localize("Asia/Riyadh")
+                  parts.append(d); record("ERA5 reanalysis",r.url,len(d),json.dumps(j.get("hourly_units",{}),ensure_ascii=False))
+              except Exception as e: fail("ERA5 "+a,e)
+          if parts:
+              era=pd.concat(parts).drop_duplicates("time").set_index("time").sort_index().reindex(local_index)
+              era.insert(0,"timestamp_UTC",era.index.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"))
+              era.insert(1,"timestamp_Asia_Riyadh",era.index.strftime("%Y-%m-%dT%H:%M:%S+03:00"))
+              era=era.reset_index(drop=True)
+              units={"temperature_2m":"degC","relative_humidity_2m":"pct","dew_point_2m":"degC","surface_pressure":"hPa","pressure_msl":"hPa","wind_speed_10m":"m_s","wind_direction_10m":"deg","wind_gusts_10m":"m_s","precipitation":"mm","rain":"mm","shortwave_radiation":"W_m2","direct_radiation":"W_m2","diffuse_radiation":"W_m2","cloud_cover":"pct","vapour_pressure_deficit":"kPa"}
+              era=era.rename(columns={k:k+"_"+v for k,v in units.items()})
+              tables["ERA5_HOURLY"]=era
+          # IEM: native METAR/SPECI. Retain raw reports and source units.
+          iem="https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
+          try:
+              p=[("station","OEAH"),("network","SA__ASOS"),("data","all"),("year1","2024"),("month1","8"),("day1","31"),("year2","2026"),("month2","1"),("day2","1"),("tz","Etc/UTC"),("format","onlycomma"),("latlon","yes"),("elev","yes"),("missing","M"),("trace","T"),("direct","no"),("report_type","3"),("report_type","4")]
+              r=get(iem,p); raw=pd.read_csv(io.StringIO(r.text),comment="#",na_values=["M"],low_memory=False)
+              assert "valid" in raw and len(raw)>0, "No station reports"
+              t=pd.to_datetime(raw.valid,utc=True,errors="coerce")
+              raw=raw.loc[(t>=local_index[0].tz_convert("UTC"))&(t<local_index[-1].tz_convert("UTC")+pd.Timedelta(hours=1))].copy()
+              assert len(raw)>0
+              met=stamp(raw,"valid").drop_duplicates().sort_values("timestamp_UTC")
+              for src,dst,scale,offset in [("tmpf","air_temperature_degC",5/9,-32),("dwpf","dew_point_degC",5/9,-32),("sknt","wind_speed_m_s",0.514444,0),("gust","wind_gust_m_s",0.514444,0),("alti","altimeter_hPa",33.8638866667,0),("vsby","visibility_m",1609.344,0),("p01i","precipitation_1h_mm",25.4,0)]:
+                  if src in met: met[dst]=(pd.to_numeric(met[src],errors="coerce")+offset)*scale
+              if "wxcodes" in met:
+                  met["thunderstorm_reported"]=met.wxcodes.fillna("").astype(str).str.contains("TS",regex=False)
+              elif "metar" in met:
+                  met["thunderstorm_reported"]=met.metar.fillna("").astype(str).str.contains(r"(?<![A-Z])(?:VC)?TS(?:RA|GR|GS|SN)?(?![A-Z])",regex=True)
+              tables["METAR_NATIVE"]=met
+              record("IEM METAR/SPECI OEAH",r.url,len(met),"Native station records; no interpolation; raw codes retained")
+          except Exception as e: fail("IEM METAR",e)
+          # NOAA station identity verified using ISD station history.
+          try:
+              hist_url="https://www.ncei.noaa.gov/pub/data/noaa/isd-history.csv"
+              hist=pd.read_csv(io.BytesIO(get(hist_url).content),dtype=str)
+              stations=hist[(hist["ICAO"]=="OEAH")| (hist["USAF"]=="404200")].copy()
+              assert not stations.empty,"OEAH not found"
+              tables["STATION_METADATA"]=stations
+              record("NOAA ISD station history",hist_url,len(stations),"Station metadata")
+              ns=[]
+              for year in [2024,2025]:
+                  rows=stations[(stations["BEGIN"].astype(str)<=str(year)+"1231")&(stations["END"].astype(str)>=str(year)+"0101")]
+                  for _,s in rows.drop_duplicates(["USAF","WBAN"]).iterrows():
+                      url=f"https://www.ncei.noaa.gov/data/global-hourly/access/{year}/{s.USAF}{s.WBAN}.csv"
+                      try:
+                          n=pd.read_csv(io.BytesIO(get(url).content),low_memory=False,dtype={"STATION":str})
+                          t=pd.to_datetime(n.DATE,utc=True,errors="coerce")
+                          n=n.loc[(t>=local_index[0].tz_convert("UTC"))&(t<local_index[-1].tz_convert("UTC")+pd.Timedelta(hours=1))]
+                          if len(n): ns.append(stamp(n,"DATE")); record("NOAA Global Hourly",url,len(n),"Native source fields and quality codes retained")
+                      except Exception as e: fail(url,e)
+              if ns: tables["NOAA_NATIVE"]=pd.concat(ns,ignore_index=True).drop_duplicates().sort_values("timestamp_UTC")
+          except Exception as e: fail("NOAA station inventory",e)
+          # Regional storm observations only; not experimental event assignments.
+          if "METAR_NATIVE" in tables and "thunderstorm_reported" in tables["METAR_NATIVE"]:
+              m=tables["METAR_NATIVE"]
+              ts=m[m.thunderstorm_reported].copy()
+              ts=ts[ts.timestamp_Asia_Riyadh.str[:10].between("2025-02-13","2025-03-23")]
+              if len(ts):
+                  tables["STORM_REPORTS"]=ts
+                  tt=pd.to_datetime(m.timestamp_UTC,utc=True)
+                  storm_times=pd.to_datetime(ts.timestamp_UTC,utc=True)
+                  select=pd.Series(False,index=m.index)
+                  for t in storm_times: select|=(tt>=t-pd.Timedelta(hours=6))&(tt<=t+pd.Timedelta(hours=6))
+                  tables["STORM_WINDOWS"]=m.loc[select]
+          tables["SOURCES"]=pd.DataFrame(sources,columns=["source","url","records","notes"])
+          if errors: tables["DOWNLOAD_LIMITATIONS"]=pd.DataFrame(errors)
+          actual=[k for k in tables if k in ["ERA5_HOURLY","METAR_NATIVE","NOAA_NATIVE"]]
+          assert actual, "No historical data source downloaded"
+          for k,d in tables.items(): d.to_csv(out/(k+".csv"),index=False)
+          with pd.ExcelWriter(out/"OEAH_Historical_Weather_2024_2025.xlsx",engine="xlsxwriter",engine_kwargs={"options":{"strings_to_urls":False,"strings_to_formulas":False}}) as writer:
+              for k,d in tables.items():
+                  d.to_excel(writer,sheet_name=k,index=False)
+                  ws=writer.sheets[k]; ws.freeze_panes(1,2); ws.autofilter(0,0,len(d),len(d.columns)-1)
+                  ws.set_column(0,len(d.columns)-1,20)
+                  if "timestamp_UTC" in d.columns: ws.set_column(0,1,28)
+          summary={k:{"rows":len(v),"columns":len(v.columns),"nonmissing":{c:int(v[c].notna().sum()) for c in v.columns}} for k,v in tables.items()}
+          (out/"summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps({k:len(v) for k,v in tables.items()}),flush=True)
+          PY
+      - name: Upload weather archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: OEAH-weather-2024-2025
+          path: weather_output/
+          if-no-files-found: error
+          retention-days: 7
